@@ -1,0 +1,37 @@
+<Window x:Class="Video2Transcript.GrabberWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="Page du cours" Width="1000" Height="720" MinWidth="700" MinHeight="480"
+        WindowStartupLocation="CenterOwner" Background="{StaticResource Page}" Foreground="{StaticResource Ink}"
+        FontFamily="Segoe UI" FontSize="13">
+    <DockPanel>
+        <Border DockPanel.Dock="Top" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="16,10">
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Page du cours" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="PageTitle" Text="Chargement…" FontSize="12" Foreground="{StaticResource Muted}"
+                               TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button Content="&#xE72B;" FontFamily="Segoe MDL2 Assets" ToolTip="Page précédente"
+                            Style="{StaticResource Secondary}" Click="OnBack"/>
+                    <Button Content="&#xE72C;" FontFamily="Segoe MDL2 Assets" ToolTip="Recharger la page"
+                            Style="{StaticResource Secondary}" Margin="8,0,0,0" Click="OnReload"/>
+                    <Button Content="Annuler" Style="{StaticResource Secondary}" Margin="8,0,0,0" IsCancel="True" Click="OnCancel"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <Border x:Name="StatusBar" DockPanel.Dock="Bottom" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0"
+                Background="{StaticResource BrandSoft}" Padding="16,12">
+            <StackPanel>
+                <TextBlock x:Name="StatusTitle" Text="Chargement de la page…" FontWeight="SemiBold"/>
+                <TextBlock x:Name="StatusHelp" Text="Patientez un instant." Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <wv2:WebView2 x:Name="Web"/>
+    </DockPanel>
+</Window>

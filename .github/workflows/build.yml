@@ -1,0 +1,230 @@
+name: build
+
+# Compile l'application Windows à chaque poussée (et la teste sans interface),
+# compile l'application macOS sur les étiquettes de version, puis publie les
+# deux archives dans une release GitHub.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Versions des outils embarqués dans l'archive Windows.
+  WHISPER_BUILD: b5907
+  FFMPEG_ZIP: ffmpeg-n8.1-latest-win64-lgpl-8.1.zip
+  QJS_TAG: v0.18.0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # La mise à jour intégrée compare la version de l'application à l'étiquette
+      # de la release : les trois doivent dire la même chose.
+      - name: Version cohérente avec l'étiquette
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          win="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' windows/video2transcript.csproj)"
+          mac="$(sed -n 's/^VERSION="\(.*\)"/\1/p' video2transcript)"
+          echo "étiquette $tag — Windows $win — macOS $mac"
+          [ "$tag" = "$win" ] && [ "$tag" = "$mac" ]
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Compiler
+        run: dotnet publish windows/video2transcript.csproj -c Release -o dist/video2transcript
+
+      - name: Embarquer ffmpeg, whisper.cpp, yt-dlp et QuickJS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $tools = 'dist/video2transcript/tools'
+          New-Item -ItemType Directory -Force $tools | Out-Null
+
+          Invoke-WebRequest "https://github.com/ggml-org/whisper.cpp/releases/download/$env:WHISPER_BUILD/whisper-bin-x64.zip" -OutFile whisper.zip
+          Expand-Archive whisper.zip -DestinationPath whisper
+          Copy-Item -Path whisper/Release/whisper-cli.exe, whisper/Release/*.dll -Destination $tools
+
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$env:FFMPEG_ZIP" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
+          $ffmpeg = Get-ChildItem ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item -Path $ffmpeg.FullName, (Join-Path $ffmpeg.DirectoryName 'ffprobe.exe') -Destination $tools
+
+          # yt-dlp (vidéos YouTube) : toujours la dernière version, YouTube rendant
+          # vite les anciennes inutilisables. QuickJS-NG lui sert d'interpréteur JavaScript.
+          Invoke-WebRequest 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile (Join-Path $tools 'yt-dlp.exe')
+          Invoke-WebRequest "https://github.com/quickjs-ng/quickjs/releases/download/$env:QJS_TAG/qjs-windows-x86_64.exe" -OutFile (Join-Path $tools 'qjs.exe')
+          $qjs = (Resolve-Path (Join-Path $tools 'qjs.exe')).Path
+          & (Join-Path $tools 'yt-dlp.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'yt-dlp ne se lance pas' }
+          # L'en-tête de diagnostic doit citer QuickJS : c'est la preuve que yt-dlp le trouve et le lance.
+          $header = & (Join-Path $tools 'yt-dlp.exe') -v --ignore-config --js-runtimes "quickjs:$qjs" --simulate 'https://example.invalid/x' 2>&1 | Out-String
+          $header -split "`n" | Select-String 'JS runtimes'
+          if ($header -notmatch 'JS runtimes: quickjs') { throw "yt-dlp ne trouve pas QuickJS" }
+          $global:LASTEXITCODE = 0   # l'adresse d'essai n'existe pas : l'échec de yt-dlp est attendu
+
+          Copy-Item windows/LICENSES-tools.txt (Join-Path $tools 'LICENSES.txt')
+          Copy-Item windows/LISEZMOI.txt dist/video2transcript/LISEZMOI.txt
+          Get-ChildItem dist/video2transcript -Recurse | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Test — écrans de l'application
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path dist/video2transcript/video2transcript.exe
+          $p = Start-Process $exe -ArgumentList '--selftest-ui', "$PWD\shots" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'délai dépassé' }
+          if (Test-Path selftest-error.txt) { Get-Content selftest-error.txt }
+          if ($p.ExitCode -ne 0) { throw "code de sortie $($p.ExitCode)" }
+          Get-ChildItem shots
+
+      - name: Test — transcription réelle (ffmpeg + whisper)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest 'https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav' -OutFile jfk.wav
+          $exe = Resolve-Path dist/video2transcript/video2transcript.exe
+          $p = Start-Process $exe -ArgumentList '--cli', "$PWD\jfk.wav", "$PWD\cli-out", 'tiny' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); throw 'délai dépassé' }
+          if (Test-Path cli-out/cli.log) { Get-Content cli-out/cli.log }
+          if ($p.ExitCode -ne 0) { throw "code de sortie $($p.ExitCode)" }
+          $text = Get-Content cli-out/jfk.txt -Raw
+          Write-Host "Transcription : $text"
+          if ($text -notmatch 'country') { throw 'la transcription ne contient pas le texte attendu' }
+
+      - name: Test — navigateur intégré (repérage du son sur une page)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path dist/video2transcript/video2transcript.exe
+          $page = 'https://hls-js.netlify.app/demo/?src=https%3A%2F%2Fdevstreaming-cdn.apple.com%2Fvideos%2Fstreaming%2Fexamples%2Fimg_bipbop_adv_example_fmp4%2Fmaster.m3u8'
+          $p = Start-Process $exe -ArgumentList '--selftest-grab', $page, "$PWD\grab.txt" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(150000)) { $p.Kill(); throw 'délai dépassé' }
+          if (Test-Path selftest-error.txt) { Get-Content selftest-error.txt }
+          if (Test-Path grab.txt) { Write-Host "Flux retenu : $(Get-Content grab.txt)" }
+          if ($p.ExitCode -ne 0) { throw "code de sortie $($p.ExitCode)" }
+
+      - name: Test — vidéo YouTube (yt-dlp)
+        # YouTube refuse souvent les machines des centres de données : un échec
+        # ici ne dit rien de ce qui se passera chez l'utilisateur.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path dist/video2transcript/video2transcript.exe
+          $p = Start-Process $exe -ArgumentList '--cli', 'https://www.youtube.com/watch?v=jNQXAC9IVRw', "$PWD\yt-out", 'tiny' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); throw 'délai dépassé' }
+          if (Test-Path yt-out/cli.log) { Get-Content yt-out/cli.log }
+          if ($p.ExitCode -ne 0) { throw "code de sortie $($p.ExitCode)" }
+          Get-ChildItem yt-out -Filter *.txt | ForEach-Object { Write-Host "$($_.Name) : $(Get-Content $_.FullName -Raw)" }
+
+      - name: Test — mise à jour intégrée
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # La « nouvelle version » : l'application compilée, plus un fichier témoin,
+          # servie en local à la place de GitHub.
+          New-Item -ItemType Directory -Force feed/src | Out-Null
+          Copy-Item dist/video2transcript feed/src/video2transcript -Recurse
+          Set-Content feed/src/video2transcript/TEMOIN.txt 'nouvelle version'
+          Compress-Archive -Path feed/src/video2transcript -DestinationPath feed/video2transcript-windows-x64.zip
+          $sha = (Get-FileHash feed/video2transcript-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          @{
+            tag_name = 'v99.0.0'
+            assets = @(@{
+              name = 'video2transcript-windows-x64.zip'
+              browser_download_url = 'http://127.0.0.1:8765/video2transcript-windows-x64.zip'
+              digest = "sha256:$sha"
+            })
+          } | ConvertTo-Json -Depth 4 | Set-Content feed/latest.json
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'feed' -PassThru -WindowStyle Hidden
+          $ready = $false
+          foreach ($i in 1..30) {
+            try { $null = Invoke-WebRequest 'http://127.0.0.1:8765/latest.json'; $ready = $true; break } catch { Start-Sleep 1 }
+          }
+          if (-not $ready) { throw 'le serveur local ne répond pas' }
+          Get-Content feed/latest.json
+
+          # L'installation existante : une copie de l'application, qui se met à jour elle-même.
+          Copy-Item dist/video2transcript installed -Recurse
+          $env:V2T_UPDATE_FEED = 'http://127.0.0.1:8765/latest.json'
+          $p = Start-Process "$PWD\installed\video2transcript.exe" -ArgumentList '--selftest-update', "$PWD\update.txt" -PassThru
+          $null = $p.Handle
+          $ended = $p.WaitForExit(300000)
+          Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ended) { $p.Kill(); throw 'délai dépassé' }
+          if (Test-Path update.txt) { Get-Content update.txt }
+          if ($p.ExitCode -ne 0) { throw "code de sortie $($p.ExitCode)" }
+          if (-not (Test-Path installed/TEMOIN.txt)) { throw 'le fichier témoin de la nouvelle version est absent' }
+          if (-not (Test-Path installed/video2transcript.exe.old)) { throw "l'ancien exécutable n'a pas été mis de côté" }
+
+          # La version installée doit démarrer.
+          $env:V2T_UPDATE_FEED = ''
+          $p = Start-Process "$PWD\installed\video2transcript.exe" -ArgumentList '--selftest-ui', "$PWD\shots-maj" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'délai dépassé' }
+          if ($p.ExitCode -ne 0) { throw "la version installée ne démarre pas (code $($p.ExitCode))" }
+          Remove-Item feed, installed, shots-maj -Recurse -Force
+
+      - name: Archive
+        shell: pwsh
+        run: Compress-Archive -Path dist/video2transcript -DestinationPath video2transcript-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: video2transcript-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: captures-windows
+          path: shots
+          if-no-files-found: ignore
+
+  macos:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compiler
+        run: |
+          ./app/fetch-tools.sh
+          ./app/build.sh
+          cp build/video2transcript.zip video2transcript-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: video2transcript-macos.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            artifacts/windows/video2transcript-windows-x64.zip \
+            artifacts/macos/video2transcript-macos.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "video2transcript ${GITHUB_REF_NAME#v}" \
+            --notes "Installation : voir le [README](https://github.com/$GITHUB_REPOSITORY#installation)."
