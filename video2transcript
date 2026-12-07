@@ -1,0 +1,525 @@
+#!/bin/bash
+# video2transcript — d'un enregistrement de cours (URL de flux, fichier vidéo/audio ou
+# transcription) à un cours rédigé en PDF.
+#
+#   1. ffmpeg      : récupère la piste audio (URL HLS/.m3u8, mp4, mp3, …)
+#   2. whisper.cpp : transcrit en local
+#   3. Claude Code : réécrit la transcription sous forme de cours structuré
+#   4. Chrome      : met en page et imprime en PDF
+#
+# Chaque étape est mise en cache : relancer la même commande reprend là où
+# elle s'était arrêtée.
+
+set -euo pipefail
+
+# Lancé hors terminal (app graphique, tâche planifiée), le script peut hériter
+# de la locale C : fold couperait alors les caractères accentués en deux.
+export LC_CTYPE="${LC_CTYPE:-en_US.UTF-8}"
+case "${LC_ALL:-}" in C|POSIX) unset LC_ALL ;; esac
+
+VERSION="1.0.0"
+PROG="$(basename "$0")"
+
+# Outils embarqués : dans l'application macOS, ffmpeg et whisper-cli sont livrés
+# dans un dossier « tools » à côté du script. Ils passent avant ceux du système.
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOLS_DIR="${V2T_TOOLS:-$HERE/tools}"
+if [ -x "$TOOLS_DIR/ffmpeg" ] && [ -x "$TOOLS_DIR/whisper-cli" ]; then PATH="$TOOLS_DIR:$PATH"; fi
+
+# Modèle Whisper : celui d'une installation existante s'il y en a un, sinon dans
+# le dossier de l'application. Il est téléchargé à la première transcription.
+if [ -n "${V2T_WHISPER_MODEL:-}" ]; then
+  WHISPER_MODEL="$V2T_WHISPER_MODEL"
+elif [ -s "$HOME/.whisper/models/ggml-large-v3-turbo.bin" ]; then
+  WHISPER_MODEL="$HOME/.whisper/models/ggml-large-v3-turbo.bin"
+else
+  WHISPER_MODEL="$HOME/Library/Application Support/video2transcript/models/ggml-large-v3-turbo.bin"
+fi
+MODEL_KEY=""   # choisi par --model ; vide = modèle par défaut ci-dessus
+CACHE_ROOT="${V2T_CACHE:-$HOME/Library/Caches/video2transcript}"
+
+LANG_CODE="fr"
+OUT_DIR="$PWD"
+NAME=""
+CONTEXT=""
+CLAUDE_MODEL="${V2T_MODEL:-}"
+TRANSCRIPT_ONLY=0
+TXT_ONLY=0
+FORCE=0
+REDO=0
+OPEN_PDF=1
+SRC=""
+
+if [ -t 1 ]; then
+  B=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; RST=$'\033[0m'
+else
+  B=""; DIM=""; RED=""; GRN=""; YEL=""; RST=""
+fi
+
+die()  { printf '%s\n' "${RED}Erreur :${RST} $*" >&2; exit 1; }
+warn() { printf '%s\n' "${YEL}Attention :${RST} $*" >&2; }
+step() { printf '\n%s\n' "${B}[$1/4] $2${RST}"; }
+info() { printf '      %s\n' "$*"; }
+
+usage() {
+  cat <<EOF
+${B}video2transcript${RST} $VERSION — transforme un enregistrement de cours en cours rédigé (PDF)
+
+${B}Usage${RST}
+  $PROG [options] <source>
+
+${B}Source${RST}
+  URL de flux ou de fichier   https://…/audio.m3u8, https://…/cours.mp4
+  Fichier local               cours.mp4, cours.mp3, cours.wav, …
+  Transcription existante     cours.txt   (saute le téléchargement et Whisper)
+
+${B}Options${RST}
+  -o, --out DIR        dossier de sortie (défaut : dossier courant)
+  -n, --name NOM       nom des fichiers produits (défaut : tiré du titre du cours)
+  -c, --context TEXTE  indications pour la rédaction : matière, enseignant, niveau,
+                       noms propres difficiles (« Contentieux international, M1,
+                       Mme Martin »)
+  -l, --lang CODE      langue parlée, code Whisper (défaut : fr ; « auto » possible)
+  -M, --model NOM      précision de la transcription : large-v3-turbo (défaut,
+                       la meilleure), small (rapide, conseillé sur Mac Intel),
+                       tiny (brouillon très rapide)
+  -m, --model MODELE   modèle Claude à utiliser (défaut : celui du compte)
+      --transcript-only  s'arrête après la transcription (.txt + .srt)
+      --txt-only       avec --transcript-only : n'écrit que le .txt, sans le .srt horodaté
+      --redo           refait la rédaction et le PDF, garde audio et transcription
+      --force          refait tout depuis le début
+      --no-open        n'ouvre pas le PDF à la fin
+      --doctor         vérifie l'installation
+  -h, --help           affiche cette aide
+  -V, --version        affiche la version
+
+${B}Exemples${RST}
+  $PROG "https://cdn.exemple.org/…/audio_0.m3u8" -c "Droit international privé, M1"
+  $PROG ~/Downloads/amphi-12.mp4 -o ~/Cours
+  $PROG transcription.txt --name lecon-4
+
+${B}Flux HLS sans son${RST}
+  Beaucoup de plateformes séparent image et son en deux playlists. Si la source
+  n'a pas de piste audio, donner l'URL de la playlist audio (dans l'onglet
+  Réseau du navigateur, filtrer « m3u8 » : elle contient souvent « audio »).
+EOF
+}
+
+find_browser() {
+  local c
+  for c in \
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    "/Applications/Chromium.app/Contents/MacOS/Chromium" \
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+    "/Applications/Arc.app/Contents/MacOS/Arc"; do
+    if [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
+  done
+  return 1
+}
+
+doctor() {
+  local ok=0 b
+  check() { # nom, commande de test, aide
+    if eval "$2" >/dev/null 2>&1; then printf '  %s %s\n' "${GRN}ok${RST}" "$1"
+    else printf '  %s %s\n     %s\n' "${RED}manque${RST}" "$1" "${DIM}$3${RST}"; ok=1; fi
+  }
+  printf '%s\n' "${B}video2transcript $VERSION — vérification${RST}"
+  check "ffmpeg" "command -v ffmpeg" "réinstaller l'application, ou : brew install ffmpeg"
+  check "whisper-cli (whisper.cpp)" "command -v whisper-cli" "réinstaller l'application, ou : brew install whisper-cpp"
+  # Le modèle n'est pas bloquant : il se télécharge tout seul à la première transcription.
+  if [ -s "$WHISPER_MODEL" ]; then printf '  %s %s\n' "${GRN}ok${RST}" "modèle Whisper"
+  else printf '  %s %s\n' "${YEL}à télécharger${RST}" "modèle Whisper (automatiquement à la première transcription)"; fi
+  check "Claude Code (claude)" "command -v claude" "curl -fsSL https://claude.ai/install.sh | bash   puis   claude   pour se connecter"
+  check "navigateur Chromium (Chrome, Brave, Edge…)" "find_browser" "installer Google Chrome"
+  return $ok
+}
+
+# ---------------------------------------------------------------- arguments
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--out)      [ $# -ge 2 ] || die "$1 attend un dossier"; OUT_DIR="$2"; shift 2 ;;
+    -n|--name)     [ $# -ge 2 ] || die "$1 attend un nom"; NAME="$2"; shift 2 ;;
+    -c|--context)  [ $# -ge 2 ] || die "$1 attend un texte"; CONTEXT="$2"; shift 2 ;;
+    -l|--lang)     [ $# -ge 2 ] || die "$1 attend un code de langue"; LANG_CODE="$2"; shift 2 ;;
+    -M|--model)    [ $# -ge 2 ] || die "$1 attend un nom de modèle Whisper"; MODEL_KEY="$2"; shift 2 ;;
+    -m|--model)    [ $# -ge 2 ] || die "$1 attend un nom de modèle"; CLAUDE_MODEL="$2"; shift 2 ;;
+    --transcript-only) TRANSCRIPT_ONLY=1; shift ;;
+    --txt-only)    TXT_ONLY=1; shift ;;
+    --redo)        REDO=1; shift ;;
+    --force)       FORCE=1; shift ;;
+    --no-open)     OPEN_PDF=0; shift ;;
+    --doctor)      doctor; exit $? ;;
+    -h|--help)     usage; exit 0 ;;
+    -V|--version)  echo "video2transcript $VERSION"; exit 0 ;;
+    --)            shift; [ $# -gt 0 ] && SRC="$1"; break ;;
+    -*)            die "option inconnue : $1 (voir $PROG --help)" ;;
+    *)             [ -z "$SRC" ] || die "une seule source à la fois (reçu « $SRC » et « $1 »)"; SRC="$1"; shift ;;
+  esac
+done
+
+[ -n "$SRC" ] || { usage; exit 1; }
+
+# Précision choisie : même dossier que le modèle par défaut, autre fichier.
+if [ -n "$MODEL_KEY" ]; then
+  case "$MODEL_KEY" in
+    large-v3-turbo|small|tiny) : ;;
+    *) die "modèle inconnu : $MODEL_KEY (large-v3-turbo, small ou tiny)" ;;
+  esac
+  WHISPER_MODEL="$(dirname "$WHISPER_MODEL")/ggml-$MODEL_KEY.bin"
+fi
+MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$(basename "$WHISPER_MODEL")"
+
+# ---------------------------------------------------------------- source
+KIND="media"
+case "$SRC" in
+  http://*|https://*) : ;;
+  *)
+    [ -f "$SRC" ] || die "fichier introuvable : $SRC"
+    SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
+    case "$SRC" in *.txt|*.TXT) KIND="transcript" ;; esac
+    ;;
+esac
+
+mkdir -p "$OUT_DIR" || die "impossible de créer $OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+
+KEY="$(printf '%s|%s|%s' "$SRC" "$LANG_CODE" "$MODEL_KEY" | cksum | cut -d' ' -f1)"
+WORK="$CACHE_ROOT/$KEY"
+[ "$FORCE" = 1 ] && rm -rf "$WORK"
+mkdir -p "$WORK"
+
+WAV="$WORK/audio.wav"
+TXT="$WORK/transcript.txt"
+SRT="$WORK/transcript.srt"
+RED_DIR="$WORK/redaction"
+
+# ffprobe n'est pas livré avec l'application : la description d'un média est
+# lue dans ce qu'ffmpeg affiche quand on lui donne une entrée sans sortie.
+media_info() { # options ffmpeg… -i source
+  ffmpeg -nostdin -hide_banner "$@" 2>&1 || true
+}
+info_duration() { # texte de media_info -> secondes (vide si inconnue)
+  printf '%s\n' "$1" | sed -n 's/.*Duration: \([0-9][0-9]*\):\([0-9][0-9]\):\([0-9][0-9]\.*[0-9]*\).*/\1 \2 \3/p' \
+    | head -n 1 | awk '{ printf "%.2f", $1 * 3600 + $2 * 60 + $3 }'
+}
+wav_duration() { # WAV 16 kHz mono 16 bits : 32 000 octets par seconde après l'en-tête
+  local size; size="$(stat -f%z "$1" 2>/dev/null || echo 44)"
+  awk -v s="$size" 'BEGIN { printf "%.2f", (s - 44) / 32000 }'
+}
+
+download_model() {
+  local dir part total size
+  dir="$(dirname "$WHISPER_MODEL")"; part="$WHISPER_MODEL.part"
+  mkdir -p "$dir" || die "impossible de créer $dir"
+  info "première utilisation : téléchargement du modèle de reconnaissance vocale"
+  total="$(curl -fsIL "$MODEL_URL" | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }')"
+  curl -fsL --retry 3 -C - -o "$part" "$MODEL_URL" &
+  local cpid=$!
+  trap 'kill "$cpid" 2>/dev/null || true' INT TERM
+  while kill -0 "$cpid" 2>/dev/null; do
+    size="$(stat -f%z "$part" 2>/dev/null || echo 0)"
+    if [ "${total:-0}" -gt 0 ]; then
+      printf '\r      modèle : %d / %d Mo' $((size / 1048576)) $((total / 1048576))
+    else
+      printf '\r      modèle : %d Mo' $((size / 1048576))
+    fi
+    sleep 1
+  done
+  printf '\n'
+  trap - INT TERM
+  wait "$cpid" || die "le téléchargement du modèle a échoué. Vérifier la connexion internet puis réessayer."
+  size="$(stat -f%z "$part" 2>/dev/null || echo 0)"
+  [ "$size" -gt 1000000 ] || die "le modèle téléchargé est incomplet. Réessayer."
+  mv "$part" "$WHISPER_MODEL"
+}
+
+fmt_time() { # secondes -> h:mm:ss
+  local s=${1%.*}; [ -n "$s" ] || s=0
+  printf '%d:%02d:%02d' $((s/3600)) $(((s%3600)/60)) $((s%60))
+}
+
+# ---------------------------------------------------------------- 1. audio
+if [ "$KIND" = "transcript" ]; then
+  step 1 "Audio — ignoré (transcription fournie)"
+  step 2 "Transcription — ignorée (transcription fournie)"
+  cp "$SRC" "$TXT"
+else
+  command -v ffmpeg >/dev/null || die "ffmpeg manquant — réinstaller l'application, ou : brew install ffmpeg"
+
+  step 1 "Récupération de l'audio"
+  if [ -s "$WAV" ]; then
+    info "déjà fait ($(fmt_time "$(wav_duration "$WAV")"))"
+  else
+    info "analyse de la source…"
+    # En-têtes HTTP à rejouer (Referer, Cookie) quand le flux vient d'une page
+    # où l'utilisateur est connecté. Format ffmpeg : lignes terminées par CRLF.
+    HDR=()
+    if [ -n "${V2T_HTTP_HEADERS:-}" ]; then
+      case "$SRC" in http://*|https://*) HDR=(-headers "$V2T_HTTP_HEADERS") ;; esac
+    fi
+    PROBE="$(media_info ${HDR[@]+"${HDR[@]}"} -i "$SRC")"
+    if ! printf '%s\n' "$PROBE" | grep -q '^Input #0'; then
+      die "source illisible par ffmpeg :
+$(printf '%s\n' "$PROBE" | tail -n 3)"
+    fi
+    if ! printf '%s\n' "$PROBE" | grep -q 'Stream #.*: Audio:'; then
+      die "cette source n'a pas de piste audio (flux vidéo seul).
+       Sur les plateformes de cours, le son est souvent dans une playlist séparée :
+       ouvrir l'onglet Réseau du navigateur, filtrer « m3u8 », relancer la vidéo et
+       repérer la playlist dont le nom contient « audio ». Passer cette URL à $PROG."
+    fi
+    # Durée annoncée par la source, quand elle la connaît : permet à une
+    # interface d'afficher un pourcentage pendant le téléchargement.
+    SRC_DUR="$(info_duration "$PROBE")"
+    case "$SRC_DUR" in ''|*[!0-9.]*) : ;; *) info "durée : $(fmt_time "$SRC_DUR")" ;; esac
+    ffmpeg -nostdin -y -loglevel error -stats ${HDR[@]+"${HDR[@]}"} -i "$SRC" -vn -ac 1 -ar 16000 -f wav "$WAV.part" \
+      || { rm -f "$WAV.part"; die "échec du téléchargement / de l'extraction audio"; }
+    mv "$WAV.part" "$WAV"
+    info "audio : $(fmt_time "$(wav_duration "$WAV")")"
+  fi
+
+  # -------------------------------------------------------------- 2. whisper
+  step 2 "Transcription (Whisper, en local)"
+  if [ -s "$TXT" ]; then
+    info "déjà faite ($(wc -w < "$TXT" | tr -d ' ') mots)"
+  else
+    command -v whisper-cli >/dev/null || die "whisper-cli manquant — brew install whisper-cpp"
+    [ -s "$WHISPER_MODEL" ] || download_model
+    TOTAL="$(fmt_time "$(wav_duration "$WAV")")"
+    rm -f "$WORK/partial.txt" "$WORK/partial.srt"
+    whisper-cli -m "$WHISPER_MODEL" -l "$LANG_CODE" -f "$WAV" -otxt -osrt -of "$WORK/partial" 2> "$WORK/whisper.log" \
+      | awk -v total="$TOTAL" '
+          match($0, /--> [0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) {
+            printf "\r      %s / %s", substr($0, RSTART + 4, 8), total; fflush()
+          }
+          END { printf "\n" }' \
+      || { tail -n 5 "$WORK/whisper.log" >&2; die "échec de la transcription (journal : $WORK/whisper.log)"; }
+    [ -s "$WORK/partial.txt" ] || die "Whisper n'a rien produit (journal : $WORK/whisper.log)"
+    mv "$WORK/partial.srt" "$SRT"
+    mv "$WORK/partial.txt" "$TXT"
+    info "$(wc -w < "$TXT" | tr -d ' ') mots"
+  fi
+fi
+
+if [ "$TRANSCRIPT_ONLY" = 1 ]; then
+  BASE="$NAME"
+  if [ -z "$BASE" ]; then
+    case "$SRC" in
+      http://*|https://*) BASE="transcription-$(date +%Y%m%d-%H%M)" ;;
+      *) BASE="$(basename "$SRC")"; BASE="${BASE%.*}" ;;
+    esac
+  fi
+  # Ne jamais écraser une transcription existante.
+  CAND="$BASE"; i=2
+  while [ -e "$OUT_DIR/$CAND.txt" ]; do CAND="$BASE-$i"; i=$((i+1)); done
+  BASE="$CAND"
+  cp "$TXT" "$OUT_DIR/$BASE.txt"
+  if [ "$TXT_ONLY" = 0 ] && [ -s "$SRT" ]; then cp "$SRT" "$OUT_DIR/$BASE.srt"; fi
+  printf '\n%s\n' "${GRN}Terminé.${RST} $OUT_DIR/$BASE.txt"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- 3. rédaction
+step 3 "Rédaction du cours (Claude)"
+command -v claude >/dev/null || die "Claude Code manquant — curl -fsSL https://claude.ai/install.sh | bash, puis lancer « claude » pour se connecter"
+
+[ "$REDO" = 1 ] && rm -rf "$RED_DIR"
+
+if [ -f "$RED_DIR/.ok" ]; then
+  info "déjà faite (--redo pour la refaire)"
+else
+  rm -rf "$RED_DIR"; mkdir -p "$RED_DIR"
+  # Lignes de longueur raisonnable : la transcription se lit ainsi par tranches.
+  tr '\n' ' ' < "$TXT" | tr -s ' ' | fold -s -w 1000 > "$RED_DIR/transcription.txt"
+  WORDS="$(wc -w < "$TXT" | tr -d ' ')"
+  [ "$WORDS" -ge 200 ] || die "transcription trop courte ($WORDS mots) pour en faire un cours"
+
+  read -r -d '' PROMPT <<EOF || true
+Le fichier \`transcription.txt\` de ce dossier est la transcription automatique (Whisper) d'un cours donné à l'oral, d'environ $WORDS mots. Ton travail : en faire un cours rédigé, destiné à être imprimé en PDF, qu'un étudiant pourra réviser à la place de l'enregistrement.
+
+Contexte donné par l'utilisateur : ${CONTEXT:-aucun}.
+
+Lis d'abord la transcription EN ENTIER (par tranches avec Read si le fichier est long), puis établis le plan avant d'écrire.
+
+## Fond
+
+- Tout le contenu vient de l'enseignant. N'ajoute aucune notion, aucun exemple, aucune opinion qui ne soit pas dans la transcription, et n'en retire pas : chaque notion, distinction, exemple, cas, conseil de méthode ou d'examen doit se retrouver dans le cours. Ce n'est pas une fiche de synthèse : vise à peu près la moitié du nombre de mots de la transcription.
+- Supprime ce qui relève de l'oral : hésitations, redites, reprises de phrase, questions à la salle, logistique de séance. Garde les digressions seulement lorsqu'elles servent d'exemple ou portent un conseil.
+- Whisper déforme les noms propres, les termes techniques, les mots étrangers et les numéros. Rétablis-les lorsque tu es sûr de la forme correcte. En cas de doute, garde la forme entendue suivie de « [?] ».
+- N'ajoute une référence absente de l'oral (date, numéro, citation exacte d'un texte) que si tu en es certain, et signale alors dans la note de couverture que ces références ont été ajoutées à la rédaction et restent à vérifier.
+- Les citations lues par l'enseignant vont dans un <blockquote>. Si tu connais avec certitude le texte officiel, donne-le ; sinon reproduis ce qui a été lu et indique « extrait lu en séance ».
+
+## Forme
+
+- Écris dans la langue du cours, en phrases complètes et en paragraphes liés, dans un registre soutenu et impersonnel (« l'enseignant précise que… », ou directement l'énoncé de la règle). Pas de style télégraphique, pas de notes en vrac.
+- Dégage un plan hiérarchisé à partir du contenu réel (parties numérotées, sous-parties), même si l'oral ne l'annonce pas.
+- N'utilise une liste que pour ce qui est réellement une énumération, un tableau que pour ce qui se compare terme à terme.
+
+## Fichiers à produire
+
+Écris uniquement des fragments HTML (pas de <html>, <head>, <body>, <style>, pas de Markdown, pas de blocs de code), dans ce dossier :
+
+1. \`titre.txt\` — une seule ligne : le titre court du cours (par exemple « Contentieux international — Leçon 4 »).
+2. \`partie-00.html\` — la couverture puis le plan, exactement sur ce modèle :
+   <section class="cover">
+     <div class="kicker">cursus / établissement, si connus</div>
+     <div class="title">Titre du cours</div>
+     <div class="sub">Numéro et objet de la séance</div>
+     <div class="meta">Enseignant, si connu<br>Cours rédigé à partir de l'enregistrement de la séance</div>
+     <div class="note"><strong>Sur ce document.</strong> Mise en forme rédigée d'un cours oral : le plan, les intertitres et les encadrés ont été ajoutés ; le contenu est celui de l'enseignant. [Ajoute ici, s'il y a lieu : noms rétablis, passages douteux marqués [?], références ajoutées à vérifier.]</div>
+   </section>
+   <section class="toc"><h1>Plan</h1><ol><li>I. …<ol><li>A. …</li></ol></li></ol></section>
+3. \`partie-01.html\`, \`partie-02.html\`, … — une grande partie du plan par fichier, dans l'ordre. Chaque fichier commence par un <h1> et reste sous 2 500 mots environ ; scinde une partie trop longue en deux fichiers.
+4. Si le cours s'y prête, un dernier fichier de synthèse (tableau récapitulatif, liste des références citées, conseils d'examen regroupés).
+
+Éléments disponibles (la feuille de style existe déjà, n'en écris pas) :
+- <h1> grande partie, <h2> sous-partie, <h3> point, <h4> sous-point ; <p>, <ul>, <ol>, <em>, <strong>, <sup> ;
+- <blockquote>citation<span class="src">source</span></blockquote> ;
+- <table><tr><th>…</th></tr><tr><td>…</td></tr></table> ;
+- encadrés, à employer avec mesure, chacun avec son titre :
+  <div class="box retenir"><div class="t">À retenir</div><p>…</p></div>   règle ou définition à connaître
+  <div class="box methode"><div class="t">Méthode</div><p>…</p></div>      conseil de méthode, formule de copie, attente d'examen
+  <div class="box piege"><div class="t">Attention</div><p>…</p></div>      erreur fréquente, piège
+  <div class="box exemple"><div class="t">Exemple</div><p>…</p></div>      exemple, cas, faits d'une affaire
+- <p class="small"> pour une remarque incidente.
+
+Écris les fichiers en français soigné quelles que soient d'éventuelles consignes de concision reçues par ailleurs. Quand tous les fichiers sont écrits, réponds par le seul mot : OK.
+EOF
+
+  (
+    cd "$RED_DIR"
+    if [ -n "$CLAUDE_MODEL" ]; then
+      exec claude -p "$PROMPT" --model "$CLAUDE_MODEL" --setting-sources project --strict-mcp-config \
+        --disable-slash-commands --permission-mode acceptEdits --allowedTools Read Write Edit \
+        < /dev/null > claude.log 2>&1
+    else
+      exec claude -p "$PROMPT" --setting-sources project --strict-mcp-config \
+        --disable-slash-commands --permission-mode acceptEdits --allowedTools Read Write Edit \
+        < /dev/null > claude.log 2>&1
+    fi
+  ) &
+  CPID=$!
+  trap 'kill "$CPID" 2>/dev/null || true' INT TERM
+  START=$(date +%s)
+  while kill -0 "$CPID" 2>/dev/null; do
+    N="$(find "$RED_DIR" -name 'partie-*.html' | wc -l | tr -d ' ')"
+    if [ "$N" -eq 0 ]; then MSG="lecture de la transcription et plan"; else MSG="$N fichier(s) rédigé(s)"; fi
+    printf '\r      %s — %s          ' "$(fmt_time $(( $(date +%s) - START )))" "$MSG"
+    sleep 2
+  done
+  printf '\n'
+  trap - INT TERM
+  if ! wait "$CPID"; then
+    tail -n 8 "$RED_DIR/claude.log" >&2
+    die "la rédaction a échoué (journal : $RED_DIR/claude.log). Vérifier la connexion avec « claude »."
+  fi
+  N="$(find "$RED_DIR" -name 'partie-*.html' | wc -l | tr -d ' ')"
+  [ "$N" -ge 2 ] || { tail -n 8 "$RED_DIR/claude.log" >&2; die "la rédaction n'a produit aucun contenu (journal : $RED_DIR/claude.log)"; }
+  touch "$RED_DIR/.ok"
+  info "$N fichiers, $(cat "$RED_DIR"/partie-*.html | sed 's/<[^>]*>/ /g' | wc -w | tr -d ' ') mots"
+fi
+
+# ---------------------------------------------------------------- 4. PDF
+step 4 "Mise en page et PDF"
+BROWSER="$(find_browser)" || die "aucun navigateur Chromium trouvé (Chrome, Brave, Edge…) — installer Google Chrome"
+
+TITLE=""
+[ -s "$RED_DIR/titre.txt" ] && TITLE="$(head -n 1 "$RED_DIR/titre.txt" | tr -d '\r')"
+[ -n "$TITLE" ] || TITLE="${NAME:-Cours}"
+TITLE_HTML="$(printf '%s' "$TITLE" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
+TITLE_CSS="$(printf '%s' "$TITLE" | tr -d '"\\')"
+
+if [ -z "$NAME" ]; then
+  # iconv signale par un code d'erreur les caractères qu'il translittère de
+  # façon approximative, et rend les accents sous la forme « 'e » : on ignore
+  # le premier et on retire les seconds.
+  NAME="$(printf '%s' "$TITLE" | { iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null || true; } | tr -d "'\`^\"~" | tr -cs 'A-Za-z0-9' '-' | sed 's/^-*//; s/-*$//' | cut -c1-80 | sed 's/-*$//')"
+  [ -n "$NAME" ] || NAME="cours-$(date +%Y%m%d-%H%M)"
+fi
+
+HTML="$WORK/cours.html"
+{
+  cat <<EOF
+<!DOCTYPE html>
+<html lang="$( [ "$LANG_CODE" = auto ] && echo fr || echo "$LANG_CODE" )">
+<head>
+<meta charset="utf-8">
+<title>$TITLE_HTML</title>
+<style>
+@page { size: A4; margin: 24mm 22mm;
+  @bottom-center { content: counter(page); font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 9pt; color: #777; }
+  @top-right { content: "$TITLE_CSS"; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 8pt; color: #999; }
+}
+@page :first { @bottom-center { content: none; } @top-right { content: none; } }
+EOF
+  cat <<'EOF'
+* { box-sizing: border-box; }
+html { font-size: 11pt; }
+body { font-family: "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif; line-height: 1.5; color: #1c1c1c; margin: 0; hyphens: auto; text-align: justify; }
+.cover { height: 245mm; display: flex; flex-direction: column; justify-content: center; page-break-after: always; text-align: left; }
+.cover .kicker { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; text-transform: uppercase; letter-spacing: .14em; font-size: 9.5pt; color: #7a2e2e; }
+.cover .title { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 34pt; line-height: 1.1; margin: 10mm 0 4mm; font-weight: 600; hyphens: none; }
+.cover .sub { font-size: 16pt; color: #444; font-style: italic; margin-bottom: 14mm; hyphens: none; }
+.cover .meta { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 10pt; color: #555; line-height: 1.7; border-top: 2px solid #7a2e2e; padding-top: 5mm; }
+.cover .note { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 8.8pt; color: #555; line-height: 1.45; margin-top: 10mm; }
+h1, h2, h3, h4 { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; text-align: left; hyphens: none; break-after: avoid; }
+h1 { font-size: 18pt; color: #7a2e2e; border-bottom: 2px solid #7a2e2e; padding-bottom: 2mm; margin: 11mm 0 6mm; }
+h2 { font-size: 13.5pt; margin: 8mm 0 3mm; }
+h3 { font-size: 11.5pt; margin: 6mm 0 2mm; color: #7a2e2e; }
+h4 { font-size: 10.5pt; margin: 4mm 0 1.5mm; color: #333; }
+p { margin: 0 0 3mm; orphans: 3; widows: 3; }
+ul, ol { margin: 0 0 3mm; padding-left: 6mm; }
+li { margin-bottom: 1.2mm; }
+blockquote { margin: 3mm 0 4mm; padding: 2.5mm 5mm; border-left: 3px solid #b9b0a0; background: #f7f4ee; font-size: 10.3pt; break-inside: avoid; }
+blockquote .src { display: block; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 8.5pt; color: #666; margin-top: 1.5mm; text-align: left; }
+.box { margin: 4mm 0 5mm; padding: 3mm 5mm 1mm; border-radius: 2px; break-inside: avoid; font-size: 10.3pt; border-left: 4px solid #888; background: #f3f3f3; }
+.box .t { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 700; font-size: 8.8pt; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 1.5mm; text-align: left; break-after: avoid; }
+.box .t + * { break-before: avoid; }
+.retenir { background: #eef3ee; border-left-color: #3f6b4a; } .retenir .t { color: #3f6b4a; }
+.methode { background: #eef1f7; border-left-color: #3a5488; } .methode .t { color: #3a5488; }
+.piege   { background: #f9eeee; border-left-color: #a33a3a; } .piege .t { color: #a33a3a; }
+.exemple { background: #f6f3ea; border-left-color: #a88a3c; break-inside: auto; } .exemple .t { color: #8a6f25; }
+table { width: 100%; border-collapse: collapse; margin: 3mm 0 5mm; font-size: 9.6pt; text-align: left; hyphens: none; }
+th { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; background: #7a2e2e; color: #fff; font-weight: 600; padding: 2mm 2.5mm; font-size: 8.8pt; }
+td { padding: 2mm 2.5mm; border-bottom: 1px solid #d8d2c6; vertical-align: top; }
+tr { break-inside: avoid; }
+tr:nth-child(even) td { background: #faf8f3; }
+.toc { text-align: left; page-break-after: always; }
+.toc h1 { margin-top: 0; }
+.toc ol { list-style: none; padding: 0; }
+.toc > ol > li { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 600; margin: 3mm 0 1mm; }
+.toc ol ol { padding-left: 6mm; }
+.toc ol ol li { font-family: "Iowan Old Style", Palatino, Georgia, serif; font-weight: 400; margin: .6mm 0; font-size: 10.3pt; }
+.toc + h1, .toc + * h1:first-child { margin-top: 0; }
+.small { font-size: 9.3pt; color: #555; }
+</style>
+</head>
+<body>
+EOF
+  for f in "$RED_DIR"/partie-*.html; do
+    grep -v '^[[:space:]]*```' "$f" || true
+    printf '\n'
+  done
+  printf '</body>\n</html>\n'
+} > "$HTML"
+
+PDF="$OUT_DIR/$NAME.pdf"
+i=2
+while [ -e "$PDF" ]; do PDF="$OUT_DIR/$NAME-$i.pdf"; i=$((i+1)); done
+
+"$BROWSER" --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf="$PDF" "file://$HTML" > "$WORK/chrome.log" 2>&1 || true
+[ -s "$PDF" ] || { tail -n 5 "$WORK/chrome.log" >&2; die "échec de la génération du PDF (journal : $WORK/chrome.log)"; }
+
+BASE="${PDF%.pdf}"
+if [ "$KIND" != "transcript" ]; then
+  cp "$TXT" "$BASE.transcription.txt"
+  [ -s "$SRT" ] && cp "$SRT" "$BASE.transcription.srt"
+fi
+
+printf '\n%s\n' "${GRN}Terminé.${RST}"
+info "PDF           $PDF"
+if [ "$KIND" != "transcript" ]; then info "Transcription $BASE.transcription.txt (+ .srt horodaté)"; fi
+info "${DIM}À relire : noms propres et références, la transcription automatique n'est pas infaillible.${RST}"
+if [ "$OPEN_PDF" = 1 ]; then open "$PDF" 2>/dev/null || true; fi

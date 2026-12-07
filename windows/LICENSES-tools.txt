@@ -1,0 +1,16 @@
+Ce dossier contient des programmes tiers, redistribués sans modification.
+
+FFmpeg (ffmpeg.exe, ffprobe.exe)
+  Licence : GNU Lesser General Public License, version 2.1 ou ultérieure
+            https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+  Binaires : https://github.com/BtbN/FFmpeg-Builds (variante « win64-lgpl »)
+  Sources :  https://ffmpeg.org/download.html
+             Les scripts de compilation et les sources exactes de ces binaires
+             sont publiés dans le dépôt BtbN/FFmpeg-Builds.
+
+whisper.cpp (whisper-cli.exe et bibliothèques ggml*.dll, whisper.dll, SDL2.dll…)
+  Licence : MIT
+  Projet :  https://github.com/ggml-org/whisper.cpp
+
+Les modèles Whisper téléchargés au premier lancement sont publiés par OpenAI
+sous licence MIT et convertis au format ggml par le projet whisper.cpp.

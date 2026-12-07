@@ -1,0 +1,142 @@
+name: build
+
+# Compile l'application Windows à chaque poussée (et la teste sans interface),
+# compile l'application macOS sur les étiquettes de version, puis publie les
+# deux archives dans une release GitHub.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Versions des outils embarqués dans l'archive Windows.
+  WHISPER_BUILD: b5907
+  FFMPEG_ZIP: ffmpeg-n8.1-latest-win64-lgpl-8.1.zip
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Compiler
+        run: dotnet publish windows/video2transcript.csproj -c Release -o dist/video2transcript
+
+      - name: Embarquer ffmpeg et whisper.cpp
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $tools = 'dist/video2transcript/tools'
+          New-Item -ItemType Directory -Force $tools | Out-Null
+
+          Invoke-WebRequest "https://github.com/ggml-org/whisper.cpp/releases/download/$env:WHISPER_BUILD/whisper-bin-x64.zip" -OutFile whisper.zip
+          Expand-Archive whisper.zip -DestinationPath whisper
+          Copy-Item -Path whisper/Release/whisper-cli.exe, whisper/Release/*.dll -Destination $tools
+
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$env:FFMPEG_ZIP" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
+          $ffmpeg = Get-ChildItem ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item -Path $ffmpeg.FullName, (Join-Path $ffmpeg.DirectoryName 'ffprobe.exe') -Destination $tools
+
+          Copy-Item windows/LICENSES-tools.txt (Join-Path $tools 'LICENSES.txt')
+          Copy-Item windows/LISEZMOI.txt dist/video2transcript/LISEZMOI.txt
+          Get-ChildItem dist/video2transcript -Recurse | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Test — écrans de l'application
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path dist/video2transcript/video2transcript.exe
+          $p = Start-Process $exe -ArgumentList '--selftest-ui', "$PWD\shots" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'délai dépassé' }
+          if (Test-Path selftest-error.txt) { Get-Content selftest-error.txt }
+          if ($p.ExitCode -ne 0) { throw "code de sortie $($p.ExitCode)" }
+          Get-ChildItem shots
+
+      - name: Test — transcription réelle (ffmpeg + whisper)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest 'https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav' -OutFile jfk.wav
+          $exe = Resolve-Path dist/video2transcript/video2transcript.exe
+          $p = Start-Process $exe -ArgumentList '--cli', "$PWD\jfk.wav", "$PWD\cli-out", 'tiny' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); throw 'délai dépassé' }
+          if (Test-Path cli-out/cli.log) { Get-Content cli-out/cli.log }
+          if ($p.ExitCode -ne 0) { throw "code de sortie $($p.ExitCode)" }
+          $text = Get-Content cli-out/jfk.txt -Raw
+          Write-Host "Transcription : $text"
+          if ($text -notmatch 'country') { throw 'la transcription ne contient pas le texte attendu' }
+
+      - name: Test — navigateur intégré (repérage du son sur une page)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path dist/video2transcript/video2transcript.exe
+          $page = 'https://hls-js.netlify.app/demo/?src=https%3A%2F%2Fdevstreaming-cdn.apple.com%2Fvideos%2Fstreaming%2Fexamples%2Fimg_bipbop_adv_example_fmp4%2Fmaster.m3u8'
+          $p = Start-Process $exe -ArgumentList '--selftest-grab', $page, "$PWD\grab.txt" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(150000)) { $p.Kill(); throw 'délai dépassé' }
+          if (Test-Path selftest-error.txt) { Get-Content selftest-error.txt }
+          if (Test-Path grab.txt) { Write-Host "Flux retenu : $(Get-Content grab.txt)" }
+          if ($p.ExitCode -ne 0) { throw "code de sortie $($p.ExitCode)" }
+
+      - name: Archive
+        shell: pwsh
+        run: Compress-Archive -Path dist/video2transcript -DestinationPath video2transcript-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: video2transcript-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: captures-windows
+          path: shots
+          if-no-files-found: ignore
+
+  macos:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compiler
+        run: |
+          ./app/fetch-tools.sh
+          ./app/build.sh
+          cp build/video2transcript.zip video2transcript-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: video2transcript-macos.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            artifacts/windows/video2transcript-windows-x64.zip \
+            artifacts/macos/video2transcript-macos.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "video2transcript ${GITHUB_REF_NAME#v}" \
+            --notes "Installation : voir le [README](https://github.com/$GITHUB_REPOSITORY#installation)."
